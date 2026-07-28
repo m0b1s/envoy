@@ -548,19 +548,11 @@ void GlobalRateLimitClientImpl::onActionExpirationTimer(CachedBucket* bucket, si
 
   std::shared_ptr<PercentageQuotaState> new_percentage_quota_state = nullptr;
   if (fallback_action.has_percentage_based_quota()) {
-    if (shouldReplacePercentageQuota(cached_bucket.get(), fallback_action)) {
-      ENVOY_LOG(debug,
-                "The cached percentage quota state at bucket id {} has been "
-                "replaced by the configured fallback percentage quota.",
-                id);
-      new_percentage_quota_state = std::make_shared<PercentageQuotaState>();
-    } else {
-      ENVOY_LOG(debug,
-                "The cached percentage quota state at bucket id {} is carrying "
-                "over during fallback.",
-                id);
-      new_percentage_quota_state = cached_bucket->percentage_quota_state;
-    }
+    ENVOY_LOG(debug,
+              "The cached percentage quota state at bucket id {} has been "
+              "reset for the configured fallback percentage quota.",
+              id);
+    new_percentage_quota_state = std::make_shared<PercentageQuotaState>();
   }
 
   // Build the new cached bucket from the fallback action and new token bucket.
