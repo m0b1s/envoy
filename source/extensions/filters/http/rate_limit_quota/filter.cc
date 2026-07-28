@@ -43,15 +43,6 @@ using DenyResponseSettings = RateLimitQuotaBucketSettings::DenyResponseSettings;
 
 namespace {
 
-// Returns whether or not to allow a request based on the no-assignment-behavior
-// & populates an action.
-bool noAssignmentBehaviorShouldAllow(const NoAssignmentBehavior& no_assignment_behavior) {
-  // Only a blanket DENY_ALL fall-back should block the very first request.
-  return !(no_assignment_behavior.fallback_rate_limit().has_blanket_rule() &&
-           no_assignment_behavior.fallback_rate_limit().blanket_rule() ==
-               RateLimitStrategy::DENY_ALL);
-}
-
 // Translate from the HttpStatus Code enum to the Envoy::Http::Code enum.
 Envoy::Http::Code getDenyResponseCode(const DenyResponseSettings& settings) {
   if (!settings.has_http_status()) {
@@ -114,6 +105,25 @@ bool percentageQuotaShouldAllow(const RateLimitStrategy::PercentageBasedQuota& q
     }
   }
   return false;
+}
+
+// Returns whether or not to allow a request based on the no-assignment-behavior.
+bool noAssignmentBehaviorShouldAllow(const NoAssignmentBehavior& no_assignment_behavior) {
+  const RateLimitStrategy& fallback_rate_limit = no_assignment_behavior.fallback_rate_limit();
+  switch (fallback_rate_limit.strategy_case()) {
+  case RateLimitStrategy::kBlanketRule:
+    return fallback_rate_limit.blanket_rule() != RateLimitStrategy::DENY_ALL;
+  case RateLimitStrategy::kPercentageBasedQuota: {
+    PercentageQuotaState initial_request_state;
+    return percentageQuotaShouldAllow(fallback_rate_limit.percentage_based_quota(),
+                                      initial_request_state);
+  }
+  case RateLimitStrategy::kTokenBucket:
+  case RateLimitStrategy::kRequestsPerTimeUnit:
+  case RateLimitStrategy::STRATEGY_NOT_SET:
+    return true;
+  }
+  return true; // Unreachable.
 }
 
 std::function<void(Http::ResponseHeaderMap&)>

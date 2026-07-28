@@ -11,6 +11,7 @@
 #include "envoy/grpc/status.h"
 #include "envoy/service/rate_limit_quota/v3/rlqs.pb.h"
 #include "envoy/thread_local/thread_local.h"
+#include "envoy/type/v3/percent.pb.h"
 #include "envoy/type/v3/ratelimit_strategy.pb.h"
 #include "envoy/type/v3/token_bucket.pb.h"
 
@@ -208,6 +209,20 @@ protected:
     return strategy;
   }
 
+  BucketAction buildPercentageAction(
+      const BucketId& bucket_id, uint32_t numerator,
+      envoy::type::v3::FractionalPercent::DenominatorType denominator) {
+    BucketAction action;
+    auto* percentage = action.mutable_quota_assignment_action()
+                           ->mutable_rate_limit_strategy()
+                           ->mutable_percentage_based_quota()
+                           ->mutable_percentage();
+    percentage->set_numerator(numerator);
+    percentage->set_denominator(denominator);
+    action.mutable_bucket_id()->CopyFrom(bucket_id);
+    return action;
+  }
+
   BucketAction buildRequestsPerTimeUnitAction(uint64_t requests_per_time_unit,
                                               RateLimitUnit time_unit) {
     BucketAction action;
@@ -392,6 +407,32 @@ TEST_F(GlobalClientTest, TestCreationWithDefaultDeny) {
   EXPECT_GT(denied, 0);
   EXPECT_LT(denied, 4);
   EXPECT_EQ(allowed, 0);
+}
+
+TEST_F(GlobalClientTest, TestCreationWithDefaultPercentageSeedsState) {
+  mock_stream_client->expectStreamCreation(1);
+  mock_stream_client->expectTimerCreations(reporting_interval_);
+
+  BucketAction default_percentage_action =
+      buildPercentageAction(sample_bucket_id_, 50, envoy::type::v3::FractionalPercent::HUNDRED);
+
+  RateLimitQuotaUsageReports expected_reports = buildReports(
+      std::vector<reportData>{{/*allowed=*/0, /*denied=*/1, /*bucket_id=*/sample_bucket_id_}});
+  EXPECT_CALL(
+      mock_stream_client->stream_,
+      sendMessageRaw_(Grpc::ProtoBufferEqIgnoreRepeatedFieldOrdering(expected_reports), false));
+
+  cb_ptr_->expectBuckets({sample_id_hash_});
+  global_client_->createBucket(sample_bucket_id_, sample_id_hash_, default_percentage_action,
+                               nullptr, std::chrono::milliseconds::zero(), false);
+
+  cb_ptr_->waitForExpectedBuckets();
+  auto bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  ASSERT_TRUE(bucket);
+  ASSERT_TRUE(bucket->percentage_quota_state);
+  EXPECT_EQ(bucket->percentage_quota_state->num_requests_seen.load(std::memory_order_relaxed), 1);
+  EXPECT_EQ(bucket->percentage_quota_state->num_requests_allowed.load(std::memory_order_relaxed),
+            0);
 }
 
 TEST_F(GlobalClientTest, BasicUsageReporting) {

@@ -504,6 +504,71 @@ TEST_F(FilterTest, DecodeHeadersWithoutCachedAssignment) {
   EXPECT_EQ(status, Envoy::Http::FilterHeadersStatus::Continue);
 }
 
+TEST_F(FilterTest, DecodeHeadersWithoutCachedAssignmentPercentageZeroDenies) {
+  const std::string matcher_yaml = R"EOF(
+matcher_list:
+  matchers:
+  - predicate:
+      single_predicate:
+        input:
+          typed_config:
+            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+            header_name: environment
+        value_match:
+          exact: staging
+    on_match:
+      action:
+        name: rate_limit_quota
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rate_limit_quota.v3.RateLimitQuotaBucketSettings
+          bucket_id_builder:
+            bucket_id_builder:
+              "environment":
+                string_value: "staging"
+          no_assignment_behavior:
+            fallback_rate_limit:
+              percentage_based_quota:
+                percentage:
+                  numerator: 0
+                  denominator: HUNDRED
+          reporting_interval: 5s
+)EOF";
+
+  xds::type::matcher::v3::Matcher matcher;
+  TestUtility::loadFromYaml(matcher_yaml, matcher);
+  addMatcherConfig(matcher);
+  createFilter();
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "GET"},
+                                         {":path", "/"},
+                                         {":scheme", "http"},
+                                         {":authority", "host"},
+                                         {"environment", "staging"}};
+  absl::flat_hash_map<std::string, std::string> expected_bucket_ids({{"environment", "staging"}});
+  BucketId bucket_id = bucketIdFromMap(expected_bucket_ids);
+  size_t bucket_id_hash = MessageUtil::hash(bucket_id);
+
+  BucketAction expected_action;
+  *expected_action.mutable_bucket_id() = bucket_id;
+  auto* percentage = expected_action.mutable_quota_assignment_action()
+                         ->mutable_rate_limit_strategy()
+                         ->mutable_percentage_based_quota()
+                         ->mutable_percentage();
+  percentage->set_numerator(0);
+  percentage->set_denominator(envoy::type::v3::FractionalPercent::HUNDRED);
+
+  EXPECT_CALL(*mock_local_client_, getBucket(bucket_id_hash)).WillOnce(Return(nullptr));
+  EXPECT_CALL(*mock_local_client_,
+              createBucket(ProtoEqIgnoreRepeatedFieldOrdering(bucket_id), bucket_id_hash,
+                           ProtoEq(expected_action), testing::IsNull(),
+                           std::chrono::milliseconds::zero(), false))
+      .WillOnce(Return());
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _));
+
+  Http::FilterHeadersStatus status = filter_->decodeHeaders(headers, false);
+  EXPECT_EQ(status, Envoy::Http::FilterHeadersStatus::StopIteration);
+}
+
 TEST_F(FilterTest, DecodeHeaderWithCachedAllow) {
   addMatcherConfig(MatcherConfigType::Valid);
   createFilter();

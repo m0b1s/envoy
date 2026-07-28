@@ -50,6 +50,19 @@ bool actionHasPercentageQuota(const BucketAction& bucket_action) {
          bucket_action.quota_assignment_action().rate_limit_strategy().has_percentage_based_quota();
 }
 
+std::shared_ptr<PercentageQuotaState> createPercentageQuotaStateForInitialRequest(
+    const BucketAction& default_bucket_action, bool initial_request_allowed) {
+  if (!actionHasPercentageQuota(default_bucket_action)) {
+    return nullptr;
+  }
+
+  auto percentage_quota_state = std::make_shared<PercentageQuotaState>();
+  percentage_quota_state->num_requests_seen.store(1, std::memory_order_relaxed);
+  percentage_quota_state->num_requests_allowed.store(initial_request_allowed ? 1 : 0,
+                                                     std::memory_order_relaxed);
+  return percentage_quota_state;
+}
+
 } // namespace
 
 GlobalRateLimitClientImpl::GlobalRateLimitClientImpl(
@@ -207,6 +220,13 @@ void GlobalRateLimitClientImpl::createBucketImpl(const BucketId& bucket_id, size
     uint64_t expected = num_requests.load(std::memory_order_relaxed);
     while (!num_requests.compare_exchange_weak(expected, expected + 1, std::memory_order_relaxed)) {
     }
+    if (!bucket->cached_action && actionHasPercentageQuota(bucket->default_action) &&
+        bucket->percentage_quota_state) {
+      bucket->percentage_quota_state->num_requests_seen.fetch_add(1, std::memory_order_relaxed);
+      if (initial_request_allowed) {
+        bucket->percentage_quota_state->num_requests_allowed.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
     return;
   }
 
@@ -219,8 +239,7 @@ void GlobalRateLimitClientImpl::createBucketImpl(const BucketId& bucket_id, size
       time_source_.monotonicTime().time_since_epoch());
 
   std::shared_ptr<PercentageQuotaState> percentage_quota_state =
-      actionHasPercentageQuota(default_bucket_action) ? std::make_shared<PercentageQuotaState>()
-                                                     : nullptr;
+      createPercentageQuotaStateForInitialRequest(default_bucket_action, initial_request_allowed);
 
   buckets_cache_[id] = std::make_shared<CachedBucket>(
       bucket_id,
