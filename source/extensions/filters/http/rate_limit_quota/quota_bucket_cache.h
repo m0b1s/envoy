@@ -59,7 +59,7 @@ struct CachedBucket {
                std::shared_ptr<envoy::type::v3::RateLimitStrategy> fallback_action,
                std::chrono::milliseconds fallback_ttl, const BucketAction& default_action,
                std::shared_ptr<AtomicTokenBucketImpl> token_bucket_limiter,
-               std::shared_ptr<PercentageQuotaState> percentage_quota_state)
+               std::shared_ptr<PercentageQuotaState> percentage_quota_state = nullptr)
       : bucket_id(bucket_id), quota_usage(quota_usage), cached_action(std::move(cached_action)),
         fallback_action(fallback_action), fallback_ttl(fallback_ttl),
         default_action(default_action), token_bucket_limiter(token_bucket_limiter),

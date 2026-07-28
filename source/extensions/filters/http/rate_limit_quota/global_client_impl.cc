@@ -42,6 +42,16 @@ namespace RateLimitQuota {
 using BucketAction = RateLimitQuotaResponse::BucketAction;
 using envoy::type::v3::RateLimitStrategy;
 
+namespace {
+
+bool actionHasPercentageQuota(const BucketAction& bucket_action) {
+  return bucket_action.has_quota_assignment_action() &&
+         bucket_action.quota_assignment_action().has_rate_limit_strategy() &&
+         bucket_action.quota_assignment_action().rate_limit_strategy().has_percentage_based_quota();
+}
+
+} // namespace
+
 GlobalRateLimitClientImpl::GlobalRateLimitClientImpl(
     const Grpc::GrpcServiceConfigWithHashKey& config_with_hash_key,
     Server::Configuration::FactoryContext& context, absl::string_view domain_name,
@@ -208,10 +218,15 @@ void GlobalRateLimitClientImpl::createBucketImpl(const BucketId& bucket_id, size
   std::chrono::nanoseconds now = std::chrono::duration_cast<std::chrono::nanoseconds>(
       time_source_.monotonicTime().time_since_epoch());
 
+  std::shared_ptr<PercentageQuotaState> percentage_quota_state =
+      actionHasPercentageQuota(default_bucket_action) ? std::make_shared<PercentageQuotaState>()
+                                                     : nullptr;
+
   buckets_cache_[id] = std::make_shared<CachedBucket>(
       bucket_id,
       std::make_shared<QuotaUsage>(initial_request_allowed, !initial_request_allowed, now), nullptr,
-      std::move(fallback_action), fallback_ttl, default_bucket_action, nullptr, nullptr);
+      std::move(fallback_action), fallback_ttl, default_bucket_action, nullptr,
+      percentage_quota_state);
 
   // Send initial usage report for this new bucket to notify the RLQS server of
   // the new bucket's activation.
@@ -505,6 +520,10 @@ void GlobalRateLimitClientImpl::onActionExpirationTimer(CachedBucket* bucket, si
               "No fallback action is configured for bucket id {}, reverting to "
               "its default action.",
               id);
+    std::shared_ptr<PercentageQuotaState> percentage_quota_state =
+        actionHasPercentageQuota(cached_bucket->default_action)
+            ? std::make_shared<PercentageQuotaState>()
+            : nullptr;
     buckets_cache_[id] = std::make_shared<CachedBucket>(
         /*bucket_id=*/cached_bucket->bucket_id,
         /*quota_usage=*/cached_bucket->quota_usage,
@@ -513,7 +532,7 @@ void GlobalRateLimitClientImpl::onActionExpirationTimer(CachedBucket* bucket, si
         /*fallback_ttl=*/cached_bucket->fallback_ttl,
         /*default_action=*/cached_bucket->default_action,
         /*token_bucket_limiter=*/nullptr,
-        /*percentage_quota_state=*/nullptr);
+        /*percentage_quota_state=*/percentage_quota_state);
     // Write new bucket to TLS.
     writeBucketsToTLS();
     return;
@@ -598,6 +617,10 @@ void GlobalRateLimitClientImpl::onFallbackExpirationTimer(CachedBucket* bucket, 
   // no_assignment_behavior, so do not set a cached action.
   ENVOY_LOG(debug, "The fallback action for a bucket has expired, reverting to "
                    "the default action.");
+  std::shared_ptr<PercentageQuotaState> percentage_quota_state =
+      actionHasPercentageQuota(cached_bucket->default_action)
+          ? std::make_shared<PercentageQuotaState>()
+          : nullptr;
   buckets_cache_[id] = std::make_shared<CachedBucket>(
       /*bucket_id=*/cached_bucket->bucket_id,
       /*quota_usage=*/cached_bucket->quota_usage,
@@ -606,7 +629,7 @@ void GlobalRateLimitClientImpl::onFallbackExpirationTimer(CachedBucket* bucket, 
       /*fallback_ttl=*/cached_bucket->fallback_ttl,
       /*default_action=*/cached_bucket->default_action,
       /*token_bucket_limiter=*/nullptr,
-      /*percentage_quota_state=*/nullptr);
+      /*percentage_quota_state=*/percentage_quota_state);
   // Write new bucket to TLS.
   writeBucketsToTLS();
 }

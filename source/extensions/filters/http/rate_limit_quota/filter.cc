@@ -1,5 +1,6 @@
 #include "source/extensions/filters/http/rate_limit_quota/filter.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -80,6 +81,39 @@ std::string getResponseBodyText(const DenyResponseSettings& settings) {
 
   // Otherwise use the configured HTTP body
   return settings.http_body().value();
+}
+
+uint64_t percentageTargetAllowed(const uint64_t requests_seen, const uint64_t numerator,
+                                 const uint64_t denominator) {
+  return (requests_seen / denominator) * numerator +
+         ((requests_seen % denominator) * numerator) / denominator;
+}
+
+bool percentageQuotaShouldAllow(const RateLimitStrategy::PercentageBasedQuota& quota,
+                                PercentageQuotaState& state) {
+  const auto& percentage = quota.percentage();
+  const uint64_t denominator =
+      ProtobufPercentHelper::fractionalPercentDenominatorToInt(percentage.denominator());
+  const uint64_t numerator = std::min<uint64_t>(percentage.numerator(), denominator);
+
+  if (numerator == 0) {
+    return false;
+  }
+  if (numerator == denominator) {
+    return true;
+  }
+
+  const uint64_t requests_seen =
+      state.num_requests_seen.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint64_t target_allowed = percentageTargetAllowed(requests_seen, numerator, denominator);
+  uint64_t requests_allowed = state.num_requests_allowed.load(std::memory_order_relaxed);
+  while (requests_allowed < target_allowed) {
+    if (state.num_requests_allowed.compare_exchange_weak(requests_allowed, requests_allowed + 1,
+                                                         std::memory_order_relaxed)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::function<void(Http::ResponseHeaderMap&)>
@@ -290,14 +324,21 @@ bool RateLimitQuotaFilter::shouldAllowRequest(const CachedBucket& cached_bucket)
   const BucketAction& bucket_action =
       (cached_bucket.cached_action) ? *cached_bucket.cached_action : cached_bucket.default_action;
 
-  RateLimitStrategy rate_limit_strategy =
-      (bucket_action.has_quota_assignment_action())
-          ? bucket_action.quota_assignment_action().rate_limit_strategy()
-          : RateLimitStrategy();
+  const RateLimitStrategy* rate_limit_strategy =
+      bucket_action.has_quota_assignment_action()
+          ? &bucket_action.quota_assignment_action().rate_limit_strategy()
+          : nullptr;
 
-  switch (rate_limit_strategy.strategy_case()) {
+  if (rate_limit_strategy == nullptr) {
+    ENVOY_LOG(error, "Bug: an RLQS bucket is cached with a missing "
+                     "quota_assignment_action or rate_limit_strategy causing the "
+                     "filter to fail open.");
+    return true;
+  }
+
+  switch (rate_limit_strategy->strategy_case()) {
   case RateLimitStrategy::kBlanketRule:
-    switch (rate_limit_strategy.blanket_rule()) {
+    switch (rate_limit_strategy->blanket_rule()) {
       PANIC_ON_PROTO_ENUM_SENTINEL_VALUES;
     case RateLimitStrategy::ALLOW_ALL:
       return true;
@@ -310,9 +351,16 @@ bool RateLimitQuotaFilter::shouldAllowRequest(const CachedBucket& cached_bucket)
     // TokenBucket implementation in the cache. If it's null instead, then
     // it's due to a bug, and this will crash.
     return cached_bucket.token_bucket_limiter->consume(1, false);
-  case RateLimitStrategy::kPercentageBasedQuota:
-    ENVOY_LOG(warn, "PercentageBasedQuota is not yet supported by RLQS.");
-    return true;
+  case RateLimitStrategy::kPercentageBasedQuota: {
+    if (!cached_bucket.percentage_quota_state) {
+      ENVOY_LOG(error, "Bug: an RLQS bucket is cached with a PercentageBasedQuota "
+                       "assignment without percentage quota state causing the filter "
+                       "to fail open.");
+      return true;
+    }
+    return percentageQuotaShouldAllow(rate_limit_strategy->percentage_based_quota(),
+                                      *cached_bucket.percentage_quota_state);
+  }
   case RateLimitStrategy::kRequestsPerTimeUnit:
     // TODO(tyxia) Implement RequestsPerTimeUnit.
     ENVOY_LOG(warn, "RequestsPerTimeUnit is not yet supported by RLQS.");
