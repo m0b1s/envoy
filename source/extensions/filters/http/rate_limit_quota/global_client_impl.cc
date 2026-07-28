@@ -386,8 +386,8 @@ void GlobalRateLimitClientImpl::onQuotaResponseImpl(const RateLimitQuotaResponse
         /*token_bucket_limiter=*/nullptr,
         /*percentage_quota_state=*/nullptr);
 
-    // Translate `quota_assignment_action` to a TokenBucket or a blanket
-    // assignment as appropriate.
+    // Translate `quota_assignment_action` to a TokenBucket, percentage, or
+    // blanket assignment as appropriate.
     if (action.has_quota_assignment_action()) {
       const auto& rate_limit_strategy = action.quota_assignment_action().rate_limit_strategy();
       switch (rate_limit_strategy.strategy_case()) {
@@ -440,6 +440,9 @@ void GlobalRateLimitClientImpl::onQuotaResponseImpl(const RateLimitQuotaResponse
     } else if (action.has_abandon_action()) {
       buckets_cache_.erase(bucket_id);
       ENVOY_LOG(debug, "Cached bucket wiped by abandon action for bucket id: {}.", bucket_id);
+      continue;
+    } else {
+      ENVOY_LOG(error, "Unexpected missing action in RLQS response for bucket id: {}", bucket_id);
       continue;
     }
 
