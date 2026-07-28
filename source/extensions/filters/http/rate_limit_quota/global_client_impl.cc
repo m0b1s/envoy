@@ -18,6 +18,7 @@
 #include "envoy/http/async_client.h"
 #include "envoy/server/factory_context.h"
 #include "envoy/service/rate_limit_quota/v3/rlqs.pb.h"
+#include "envoy/type/v3/percent.pb.h"
 #include "envoy/thread_local/thread_local.h"
 #include "envoy/type/v3/ratelimit_strategy.pb.h"
 #include "envoy/type/v3/token_bucket.pb.h"
@@ -210,7 +211,7 @@ void GlobalRateLimitClientImpl::createBucketImpl(const BucketId& bucket_id, size
   buckets_cache_[id] = std::make_shared<CachedBucket>(
       bucket_id,
       std::make_shared<QuotaUsage>(initial_request_allowed, !initial_request_allowed, now), nullptr,
-      std::move(fallback_action), fallback_ttl, default_bucket_action, nullptr);
+      std::move(fallback_action), fallback_ttl, default_bucket_action, nullptr, nullptr);
 
   // Send initial usage report for this new bucket to notify the RLQS server of
   // the new bucket's activation.
@@ -246,6 +247,15 @@ bool protoTokenBucketsEq(const ::envoy::type::v3::TokenBucket& new_tb,
   return (new_tb.max_tokens() == old_tb.max_tokens() &&
           new_tb.tokens_per_fill().value() == old_tb.tokens_per_fill().value() &&
           new_tb.fill_interval().nanos() == old_tb.fill_interval().nanos());
+}
+
+bool protoPercentageQuotasEq(
+    const ::envoy::type::v3::RateLimitStrategy::PercentageBasedQuota& new_percentage_quota,
+    const ::envoy::type::v3::RateLimitStrategy::PercentageBasedQuota& old_percentage_quota) {
+  const envoy::type::v3::FractionalPercent& new_percentage = new_percentage_quota.percentage();
+  const envoy::type::v3::FractionalPercent& old_percentage = old_percentage_quota.percentage();
+  return (new_percentage.numerator() == old_percentage.numerator() &&
+          new_percentage.denominator() == old_percentage.denominator());
 }
 
 std::shared_ptr<AtomicTokenBucketImpl>
@@ -289,6 +299,22 @@ bool shouldReplaceTokenBucket(const CachedBucket* cached_bucket,
                                    .token_bucket()));
 }
 
+// Updating a cached_bucket shouldn't reset the cached percentage quota state if
+// the existing percentage rate_limit_strategy matches the new one.
+bool shouldReplacePercentageQuota(const CachedBucket* cached_bucket,
+                                  const RateLimitStrategy& percentage_strategy) {
+  return (!cached_bucket->percentage_quota_state || !cached_bucket->cached_action ||
+          !cached_bucket->cached_action->has_quota_assignment_action() ||
+          !cached_bucket->cached_action->quota_assignment_action()
+               .rate_limit_strategy()
+               .has_percentage_based_quota() ||
+          !protoPercentageQuotasEq(
+              percentage_strategy.percentage_based_quota(),
+              cached_bucket->cached_action->quota_assignment_action()
+                  .rate_limit_strategy()
+                  .percentage_based_quota()));
+}
+
 void GlobalRateLimitClientImpl::onQuotaResponseImpl(const RateLimitQuotaResponse* response) {
   ENVOY_LOG(debug, "The response that is received from RLQS server:\n{}", response->DebugString());
   for (const auto& action : response->bucket_action()) {
@@ -323,7 +349,8 @@ void GlobalRateLimitClientImpl::onQuotaResponseImpl(const RateLimitQuotaResponse
         /*fallback_action=*/cached_bucket->fallback_action,
         /*fallback_ttl=*/cached_bucket->fallback_ttl,
         /*default_action=*/cached_bucket->default_action,
-        /*token_bucket_limiter=*/nullptr);
+        /*token_bucket_limiter=*/nullptr,
+        /*percentage_quota_state=*/nullptr);
 
     // Translate `quota_assignment_action` to a TokenBucket or a blanket
     // assignment as appropriate.
@@ -348,6 +375,23 @@ void GlobalRateLimitClientImpl::onQuotaResponseImpl(const RateLimitQuotaResponse
           ENVOY_LOG(info,
                     "The TokenBucket for id: {} is carried over during "
                     "response processing as the assignment hasn't changed.",
+                    bucket_id);
+        }
+        break;
+      case RateLimitStrategy::kPercentageBasedQuota:
+        // Only create new percentage quota state if the configuration is new
+        // or different from the cache.
+        if (shouldReplacePercentageQuota(cached_bucket.get(), rate_limit_strategy)) {
+          bucket->percentage_quota_state = std::make_shared<PercentageQuotaState>();
+          ENVOY_LOG(info,
+                    "A new PercentageBasedQuota state has been configured by the "
+                    "RLQS filter for id: {}",
+                    bucket_id);
+        } else {
+          bucket->percentage_quota_state = cached_bucket->percentage_quota_state;
+          ENVOY_LOG(info,
+                    "The PercentageBasedQuota state for id: {} is carried over "
+                    "during response processing as the assignment hasn't changed.",
                     bucket_id);
         }
         break;
@@ -468,7 +512,8 @@ void GlobalRateLimitClientImpl::onActionExpirationTimer(CachedBucket* bucket, si
         /*fallback_action=*/cached_bucket->fallback_action,
         /*fallback_ttl=*/cached_bucket->fallback_ttl,
         /*default_action=*/cached_bucket->default_action,
-        /*token_bucket_limiter=*/nullptr);
+        /*token_bucket_limiter=*/nullptr,
+        /*percentage_quota_state=*/nullptr);
     // Write new bucket to TLS.
     writeBucketsToTLS();
     return;
@@ -501,6 +546,23 @@ void GlobalRateLimitClientImpl::onActionExpirationTimer(CachedBucket* bucket, si
     new_token_bucket = cached_bucket->token_bucket_limiter;
   } // else not a TokenBucket fallback so leave the new token bucket null.
 
+  std::shared_ptr<PercentageQuotaState> new_percentage_quota_state = nullptr;
+  if (fallback_action.has_percentage_based_quota()) {
+    if (shouldReplacePercentageQuota(cached_bucket.get(), fallback_action)) {
+      ENVOY_LOG(debug,
+                "The cached percentage quota state at bucket id {} has been "
+                "replaced by the configured fallback percentage quota.",
+                id);
+      new_percentage_quota_state = std::make_shared<PercentageQuotaState>();
+    } else {
+      ENVOY_LOG(debug,
+                "The cached percentage quota state at bucket id {} is carrying "
+                "over during fallback.",
+                id);
+      new_percentage_quota_state = cached_bucket->percentage_quota_state;
+    }
+  }
+
   // Build the new cached bucket from the fallback action and new token bucket.
   std::shared_ptr<CachedBucket> new_bucket = std::make_shared<CachedBucket>(
       /*bucket_id=*/cached_bucket->bucket_id,
@@ -509,7 +571,8 @@ void GlobalRateLimitClientImpl::onActionExpirationTimer(CachedBucket* bucket, si
       /*fallback_action=*/cached_bucket->fallback_action,
       /*fallback_ttl=*/cached_bucket->fallback_ttl,
       /*default_action=*/cached_bucket->default_action,
-      /*token_bucket_limiter=*/new_token_bucket);
+      /*token_bucket_limiter=*/new_token_bucket,
+      /*percentage_quota_state=*/new_percentage_quota_state);
   buckets_cache_[id] = new_bucket;
   // Start the fallback ttl timer for the new bucket.
   startFallbackExpirationTimer(new_bucket.get(), id);
@@ -550,7 +613,8 @@ void GlobalRateLimitClientImpl::onFallbackExpirationTimer(CachedBucket* bucket, 
       /*fallback_action=*/cached_bucket->fallback_action,
       /*fallback_ttl=*/cached_bucket->fallback_ttl,
       /*default_action=*/cached_bucket->default_action,
-      /*token_bucket_limiter=*/nullptr);
+      /*token_bucket_limiter=*/nullptr,
+      /*percentage_quota_state=*/nullptr);
   // Write new bucket to TLS.
   writeBucketsToTLS();
 }

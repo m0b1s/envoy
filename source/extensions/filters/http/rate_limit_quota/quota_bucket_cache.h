@@ -44,6 +44,13 @@ struct QuotaUsage {
   std::atomic<std::chrono::nanoseconds> last_report;
 };
 
+struct PercentageQuotaState {
+  // Total requests evaluated by the percentage quota strategy.
+  std::atomic<uint64_t> num_requests_seen{0};
+  // Requests allowed by the percentage quota strategy.
+  std::atomic<uint64_t> num_requests_allowed{0};
+};
+
 // This object stores the data for single bucket entry. The usage cache & action
 // cache are in separate pointers to enable separate pointer-swapping.
 struct CachedBucket {
@@ -51,10 +58,12 @@ struct CachedBucket {
                std::unique_ptr<BucketAction> cached_action,
                std::shared_ptr<envoy::type::v3::RateLimitStrategy> fallback_action,
                std::chrono::milliseconds fallback_ttl, const BucketAction& default_action,
-               std::shared_ptr<AtomicTokenBucketImpl> token_bucket_limiter)
+               std::shared_ptr<AtomicTokenBucketImpl> token_bucket_limiter,
+               std::shared_ptr<PercentageQuotaState> percentage_quota_state)
       : bucket_id(bucket_id), quota_usage(quota_usage), cached_action(std::move(cached_action)),
         fallback_action(fallback_action), fallback_ttl(fallback_ttl),
-        default_action(default_action), token_bucket_limiter(token_bucket_limiter) {}
+        default_action(default_action), token_bucket_limiter(token_bucket_limiter),
+        percentage_quota_state(percentage_quota_state) {}
 
   // BucketId object that is associated with this bucket. It is part of the
   // report that is sent to RLQS server.
@@ -91,6 +100,11 @@ struct CachedBucket {
   // Rate limiter based on token bucket algorithm. Shared to make a single
   // TokenBucket reusable when copying & pointer-swapping the overall cache.
   std::shared_ptr<AtomicTokenBucketImpl> token_bucket_limiter;
+
+  // Shared state for deterministic percentage-based quota enforcement. Worker
+  // threads update the atomics without locking while cached bucket snapshots are
+  // pointer-swapped through TLS.
+  std::shared_ptr<PercentageQuotaState> percentage_quota_state;
 };
 
 /**

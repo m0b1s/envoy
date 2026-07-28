@@ -310,6 +310,9 @@ bool RateLimitQuotaFilter::shouldAllowRequest(const CachedBucket& cached_bucket)
     // TokenBucket implementation in the cache. If it's null instead, then
     // it's due to a bug, and this will crash.
     return cached_bucket.token_bucket_limiter->consume(1, false);
+  case RateLimitStrategy::kPercentageBasedQuota:
+    ENVOY_LOG(warn, "PercentageBasedQuota is not yet supported by RLQS.");
+    return true;
   case RateLimitStrategy::kRequestsPerTimeUnit:
     // TODO(tyxia) Implement RequestsPerTimeUnit.
     ENVOY_LOG(warn, "RequestsPerTimeUnit is not yet supported by RLQS.");
