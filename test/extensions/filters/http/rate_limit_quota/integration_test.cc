@@ -11,7 +11,9 @@
 #include "envoy/extensions/filters/http/rate_limit_quota/v3/rate_limit_quota.pb.h"
 #include "envoy/http/codec.h"
 #include "envoy/service/rate_limit_quota/v3/rlqs.pb.h"
+#include "envoy/type/v3/percent.pb.h"
 #include "envoy/type/v3/ratelimit_strategy.pb.h"
+#include "envoy/type/v3/ratelimit_strategy.pb.validate.h"
 
 #include "source/common/common/assert.h"
 #include "source/common/network/address_impl.h"
@@ -70,6 +72,7 @@ MATCHER_P2(ProtoEqIgnoringFieldAndOrdering, expected,
 }
 
 using BlanketRule = envoy::type::v3::RateLimitStrategy::BlanketRule;
+using FractionalPercent = envoy::type::v3::FractionalPercent;
 using envoy::type::v3::RateLimitStrategy;
 using DenyResponseSettings = envoy::extensions::filters::http::rate_limit_quota::v3::
     RateLimitQuotaBucketSettings::DenyResponseSettings;
@@ -325,6 +328,34 @@ protected:
 INSTANTIATE_TEST_SUITE_P(IpVersionsClientTypeDeferredProcessing, RateLimitQuotaIntegrationTest,
                          GRPC_CLIENT_INTEGRATION_PARAMS,
                          Grpc::GrpcClientIntegrationParamTest::protocolTestParamsToString);
+
+TEST(RateLimitQuotaApiValidationTest, PercentageBasedQuotaStrategyValidation) {
+  RateLimitStrategy percentage_strategy;
+  TestUtility::loadFromYamlAndValidate(R"EOF(
+percentage_based_quota:
+  percentage:
+    numerator: 2500
+    denominator: TEN_THOUSAND
+)EOF",
+                                       percentage_strategy);
+  EXPECT_EQ(percentage_strategy.percentage_based_quota().percentage().numerator(), 2500);
+  EXPECT_EQ(percentage_strategy.percentage_based_quota().percentage().denominator(),
+            FractionalPercent::TEN_THOUSAND);
+
+  RateLimitStrategy blanket_strategy;
+  TestUtility::loadFromYamlAndValidate(R"EOF(
+blanket_rule: ALLOW_ALL
+)EOF",
+                                       blanket_strategy);
+  EXPECT_EQ(blanket_strategy.blanket_rule(), RateLimitStrategy::ALLOW_ALL);
+
+  RateLimitStrategy missing_percentage;
+  EXPECT_THROW(TestUtility::loadFromYamlAndValidate(R"EOF(
+percentage_based_quota: {}
+)EOF",
+                                                   missing_percentage),
+               EnvoyException);
+}
 
 TEST_P(RateLimitQuotaIntegrationTest, StartFailed) {
   SKIP_IF_GRPC_CLIENT(Grpc::ClientType::GoogleGrpc);
@@ -1284,6 +1315,64 @@ TEST_P(RateLimitQuotaIntegrationTest, MultiRequestWithTokenBucketThrottling) {
       ASSERT_TRUE(expectAllowedRequest());
     }
   }
+}
+
+TEST_P(RateLimitQuotaIntegrationTest, MultiRequestWithPercentageAssignment) {
+  initializeConfig(default_matcher_);
+  HttpIntegrationTest::initialize();
+  absl::flat_hash_map<std::string, std::string> custom_headers = {{"environment", "staging"},
+                                                                  {"group", "envoy"}};
+
+  sendClientRequest(&custom_headers);
+
+  ASSERT_TRUE(rlqs_upstream_->waitForHttpConnection(*dispatcher_, rlqs_connection_));
+  ASSERT_TRUE(rlqs_connection_->waitForNewStream(*dispatcher_, rlqs_stream_));
+
+  RateLimitQuotaUsageReports initial_reports;
+  ASSERT_TRUE(rlqs_stream_->waitForGrpcMessage(*dispatcher_, initial_reports));
+  rlqs_stream_->startGrpcStream();
+
+  ASSERT_EQ(initial_reports.bucket_quota_usages_size(), 1);
+  EXPECT_EQ(initial_reports.bucket_quota_usages(0).num_requests_allowed(), 1);
+  EXPECT_EQ(initial_reports.bucket_quota_usages(0).num_requests_denied(), 0);
+  ASSERT_TRUE(expectAllowedRequest());
+
+  RateLimitQuotaResponse rlqs_response;
+  auto* bucket_action = rlqs_response.add_bucket_action();
+  bucket_action->mutable_bucket_id()->mutable_bucket()->insert({"name", "prod"});
+  bucket_action->mutable_bucket_id()->mutable_bucket()->insert({"environment", "staging"});
+  bucket_action->mutable_bucket_id()->mutable_bucket()->insert({"group", "envoy"});
+  auto* quota_assignment = bucket_action->mutable_quota_assignment_action();
+  quota_assignment->mutable_assignment_time_to_live()->set_seconds(120);
+  auto* percentage = quota_assignment->mutable_rate_limit_strategy()
+                         ->mutable_percentage_based_quota()
+                         ->mutable_percentage();
+  percentage->set_numerator(25);
+  percentage->set_denominator(FractionalPercent::HUNDRED);
+
+  WAIT_FOR_LOG_CONTAINS("debug", "RLQS buckets cache written to TLS.",
+                        { rlqs_stream_->sendGrpcMessage(rlqs_response); });
+
+  std::vector<std::string> statuses;
+  for (int i = 0; i < 8; ++i) {
+    sendClientRequest(&custom_headers);
+    if (i == 3 || i == 7) {
+      ASSERT_TRUE(expectAllowedRequest());
+      statuses.push_back("200");
+    } else {
+      ASSERT_TRUE(expectDeniedRequest(429));
+      statuses.push_back("429");
+    }
+  }
+  EXPECT_THAT(statuses, testing::ElementsAre("429", "429", "429", "200", "429", "429", "429",
+                                            "200"));
+
+  simTime().advanceTimeWait(std::chrono::seconds(report_interval_sec_));
+  RateLimitQuotaUsageReports reports;
+  ASSERT_TRUE(rlqs_stream_->waitForGrpcMessage(*dispatcher_, reports));
+  ASSERT_THAT(reports.bucket_quota_usages_size(), 1);
+  EXPECT_EQ(reports.bucket_quota_usages(0).num_requests_allowed(), 2);
+  EXPECT_EQ(reports.bucket_quota_usages(0).num_requests_denied(), 6);
 }
 
 TEST_P(RateLimitQuotaIntegrationTest, MultiRequestWithTokenBucketExpiration) {

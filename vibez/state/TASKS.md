@@ -5,5 +5,5 @@
 - [x] Task-003: Enforce percentage quota strategy in the HTTP filter
 - [x] Task-004: Accept percentage assignments in the RLQS client
 - [x] Task-005: Add unit tests for percentage strategy behavior
-- [ ] Task-006: Add integration/API validation coverage
+- [x] Task-006: Add integration/API validation coverage
 - [ ] Task-007: Documentation, changelog, and final validation
