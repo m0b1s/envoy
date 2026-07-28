@@ -882,6 +882,95 @@ TEST_F(GlobalClientTest, TestPercentageResponseProcessing) {
   waitForNotification(cb_ptr_->action_expired);
 }
 
+TEST_F(GlobalClientTest, TestPercentageResponseInteractsWithTokenBucketAndBlanketAssignments) {
+  mock_stream_client->expectStreamCreation(1);
+  mock_stream_client->expectTimerCreations(reporting_interval_, action_ttl, 5);
+
+  RateLimitQuotaUsageReports initial_report = buildReports(
+      std::vector<reportData>{{/*allowed=*/1, /*denied=*/0, /*bucket_id=*/sample_bucket_id_}});
+  EXPECT_CALL(
+      mock_stream_client->stream_,
+      sendMessageRaw_(Grpc::ProtoBufferEqIgnoreRepeatedFieldOrdering(initial_report), false));
+
+  cb_ptr_->expectBuckets({sample_id_hash_});
+  global_client_->createBucket(sample_bucket_id_, sample_id_hash_, default_allow_action, nullptr,
+                               std::chrono::milliseconds::zero(), true);
+  cb_ptr_->waitForExpectedBuckets();
+
+  BucketAction percentage_action = buildPercentageAssignmentAction(
+      sample_bucket_id_, 2500, envoy::type::v3::FractionalPercent::TEN_THOUSAND);
+  std::unique_ptr<RateLimitQuotaResponse> response = std::make_unique<RateLimitQuotaResponse>();
+  response->add_bucket_action()->CopyFrom(percentage_action);
+  global_client_->onReceiveMessage(std::move(response));
+  waitForNotification(cb_ptr_->response_processed);
+
+  std::shared_ptr<CachedBucket> bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  ASSERT_TRUE(bucket && bucket->cached_action);
+  EXPECT_TRUE(unordered_differencer_.Equals(*bucket->cached_action, percentage_action));
+  ASSERT_TRUE(bucket->percentage_quota_state);
+  EXPECT_FALSE(bucket->token_bucket_limiter);
+  std::shared_ptr<PercentageQuotaState> percentage_state = bucket->percentage_quota_state;
+  setAtomic(11, percentage_state->num_requests_seen);
+  setAtomic(2, percentage_state->num_requests_allowed);
+
+  BucketAction token_bucket_action =
+      buildTokenBucketAction(sample_bucket_id_, 10, 1, std::chrono::seconds(1));
+  response = std::make_unique<RateLimitQuotaResponse>();
+  response->add_bucket_action()->CopyFrom(token_bucket_action);
+  global_client_->onReceiveMessage(std::move(response));
+  waitForNotification(cb_ptr_->response_processed);
+
+  bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  ASSERT_TRUE(bucket && bucket->cached_action);
+  EXPECT_TRUE(unordered_differencer_.Equals(*bucket->cached_action, token_bucket_action));
+  ASSERT_TRUE(bucket->token_bucket_limiter);
+  EXPECT_FALSE(bucket->percentage_quota_state);
+
+  response = std::make_unique<RateLimitQuotaResponse>();
+  response->add_bucket_action()->CopyFrom(percentage_action);
+  global_client_->onReceiveMessage(std::move(response));
+  waitForNotification(cb_ptr_->response_processed);
+
+  bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  ASSERT_TRUE(bucket && bucket->cached_action);
+  EXPECT_TRUE(unordered_differencer_.Equals(*bucket->cached_action, percentage_action));
+  EXPECT_FALSE(bucket->token_bucket_limiter);
+  ASSERT_TRUE(bucket->percentage_quota_state);
+  EXPECT_NE(percentage_state.get(), bucket->percentage_quota_state.get());
+  EXPECT_EQ(bucket->percentage_quota_state->num_requests_seen.load(std::memory_order_relaxed), 0);
+  EXPECT_EQ(bucket->percentage_quota_state->num_requests_allowed.load(std::memory_order_relaxed),
+            0);
+  percentage_state = bucket->percentage_quota_state;
+
+  BucketAction blanket_action = buildBlanketAction(sample_bucket_id_, false);
+  response = std::make_unique<RateLimitQuotaResponse>();
+  response->add_bucket_action()->CopyFrom(blanket_action);
+  global_client_->onReceiveMessage(std::move(response));
+  waitForNotification(cb_ptr_->response_processed);
+
+  bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  ASSERT_TRUE(bucket && bucket->cached_action);
+  EXPECT_TRUE(unordered_differencer_.Equals(*bucket->cached_action, blanket_action));
+  EXPECT_FALSE(bucket->token_bucket_limiter);
+  EXPECT_FALSE(bucket->percentage_quota_state);
+
+  response = std::make_unique<RateLimitQuotaResponse>();
+  response->add_bucket_action()->CopyFrom(percentage_action);
+  global_client_->onReceiveMessage(std::move(response));
+  waitForNotification(cb_ptr_->response_processed);
+
+  bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  ASSERT_TRUE(bucket && bucket->cached_action);
+  EXPECT_TRUE(unordered_differencer_.Equals(*bucket->cached_action, percentage_action));
+  ASSERT_TRUE(bucket->percentage_quota_state);
+  EXPECT_NE(percentage_state.get(), bucket->percentage_quota_state.get());
+  EXPECT_FALSE(bucket->token_bucket_limiter);
+
+  ASSERT_TRUE(bucket->action_expiration_timer);
+  RateLimitTestClient::assertMockTimer(bucket->action_expiration_timer.get())->invokeCallback();
+  waitForNotification(cb_ptr_->action_expired);
+}
+
 // Expect assignments that don't match to any cached buckets to be dropped from
 // assignments without damaging the envoy.
 TEST_F(GlobalClientTest, TestResponseProcessingForNonExistentBucket) {

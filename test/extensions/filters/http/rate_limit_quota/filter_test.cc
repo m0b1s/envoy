@@ -4,6 +4,7 @@
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "envoy/extensions/filters/http/rate_limit_quota/v3/rate_limit_quota.pb.h"
 #include "envoy/grpc/async_client_manager.h"
@@ -44,6 +45,7 @@ using ::Envoy::Extensions::HttpFilters::RateLimitQuota::FilterConfig;
 using envoy::service::rate_limit_quota::v3::BucketId;
 using envoy::service::rate_limit_quota::v3::RateLimitQuotaResponse;
 using ::Envoy::StatusHelpers::StatusIs;
+using envoy::type::v3::FractionalPercent;
 using envoy::type::v3::RateLimitStrategy;
 using envoy::type::v3::TokenBucket;
 using Server::Configuration::MockFactoryContext;
@@ -436,6 +438,27 @@ BucketId bucketIdFromMap(const absl::flat_hash_map<std::string, std::string>& bu
   return bucket_id;
 }
 
+std::shared_ptr<CachedBucket> cachedPercentageBucket(const BucketId& bucket_id, uint32_t numerator,
+                                                     FractionalPercent::DenominatorType denominator) {
+  auto cached_action = std::make_unique<RateLimitQuotaResponse::BucketAction>();
+  auto* percentage = cached_action->mutable_quota_assignment_action()
+                         ->mutable_rate_limit_strategy()
+                         ->mutable_percentage_based_quota()
+                         ->mutable_percentage();
+  percentage->set_numerator(numerator);
+  percentage->set_denominator(denominator);
+
+  RateLimitQuotaResponse::BucketAction no_assignment_action;
+  no_assignment_action.mutable_quota_assignment_action()
+      ->mutable_rate_limit_strategy()
+      ->set_blanket_rule(RateLimitStrategy::ALLOW_ALL);
+
+  return std::make_shared<CachedBucket>(
+      bucket_id, std::make_shared<QuotaUsage>(0, 0, std::chrono::nanoseconds(0)),
+      std::move(cached_action), nullptr, std::chrono::milliseconds::zero(), no_assignment_action,
+      nullptr, std::make_shared<PercentageQuotaState>());
+}
+
 TEST_F(FilterTest, DecodeHeaderWithValidOnNoMatchDenyWithSettings) {
   addMatcherConfig(MatcherConfigType::ValidOnNoMatchConfig);
   createFilter();
@@ -736,6 +759,182 @@ TEST_F(FilterTest, DecodeHeaderWithTokenBucketDeny) {
   EXPECT_EQ(status, Envoy::Http::FilterHeadersStatus::StopIteration);
   EXPECT_EQ(bucket->quota_usage->num_requests_allowed.load(std::memory_order_relaxed), 1);
   EXPECT_EQ(bucket->quota_usage->num_requests_denied.load(std::memory_order_relaxed), 1);
+}
+
+TEST_F(FilterTest, DecodeHeadersWithPercentageZeroDeniesAllRequests) {
+  addMatcherConfig(MatcherConfigType::Valid);
+  createFilter();
+  absl::flat_hash_map<std::string, std::string> custom_value_pairs = {{"environment", "staging"},
+                                                                      {"group", "envoy"}};
+  buildCustomHeader(custom_value_pairs);
+
+  absl::flat_hash_map<std::string, std::string> expected_bucket_ids = custom_value_pairs;
+  expected_bucket_ids.insert({"name", "prod"});
+  BucketId bucket_id = bucketIdFromMap(expected_bucket_ids);
+  const size_t bucket_id_hash = MessageUtil::hash(bucket_id);
+  std::shared_ptr<CachedBucket> bucket =
+      cachedPercentageBucket(bucket_id, 0, FractionalPercent::HUNDRED);
+
+  EXPECT_CALL(*mock_local_client_, getBucket(bucket_id_hash)).Times(3).WillRepeatedly(Return(bucket));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _))
+      .Times(3);
+
+  for (int i = 0; i < 3; ++i) {
+    Http::FilterHeadersStatus status = filter_->decodeHeaders(default_headers_, false);
+    EXPECT_EQ(status, Envoy::Http::FilterHeadersStatus::StopIteration);
+  }
+  EXPECT_EQ(bucket->quota_usage->num_requests_allowed.load(std::memory_order_relaxed), 0);
+  EXPECT_EQ(bucket->quota_usage->num_requests_denied.load(std::memory_order_relaxed), 3);
+  EXPECT_EQ(bucket->percentage_quota_state->num_requests_seen.load(std::memory_order_relaxed), 0);
+  EXPECT_EQ(bucket->percentage_quota_state->num_requests_allowed.load(std::memory_order_relaxed),
+            0);
+}
+
+TEST_F(FilterTest, DecodeHeadersWithPercentageFractionDeterministicallyAllowsExpectedCount) {
+  addMatcherConfig(MatcherConfigType::Valid);
+  createFilter();
+  absl::flat_hash_map<std::string, std::string> custom_value_pairs = {{"environment", "staging"},
+                                                                      {"group", "envoy"}};
+  buildCustomHeader(custom_value_pairs);
+
+  absl::flat_hash_map<std::string, std::string> expected_bucket_ids = custom_value_pairs;
+  expected_bucket_ids.insert({"name", "prod"});
+  BucketId bucket_id = bucketIdFromMap(expected_bucket_ids);
+  const size_t bucket_id_hash = MessageUtil::hash(bucket_id);
+  std::shared_ptr<CachedBucket> bucket =
+      cachedPercentageBucket(bucket_id, 25, FractionalPercent::HUNDRED);
+
+  EXPECT_CALL(*mock_local_client_, getBucket(bucket_id_hash)).Times(8).WillRepeatedly(Return(bucket));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _))
+      .Times(6);
+
+  std::vector<Http::FilterHeadersStatus> statuses;
+  for (int i = 0; i < 8; ++i) {
+    statuses.push_back(filter_->decodeHeaders(default_headers_, false));
+  }
+
+  EXPECT_THAT(statuses, testing::ElementsAre(Http::FilterHeadersStatus::StopIteration,
+                                            Http::FilterHeadersStatus::StopIteration,
+                                            Http::FilterHeadersStatus::StopIteration,
+                                            Http::FilterHeadersStatus::Continue,
+                                            Http::FilterHeadersStatus::StopIteration,
+                                            Http::FilterHeadersStatus::StopIteration,
+                                            Http::FilterHeadersStatus::StopIteration,
+                                            Http::FilterHeadersStatus::Continue));
+  EXPECT_EQ(bucket->quota_usage->num_requests_allowed.load(std::memory_order_relaxed), 2);
+  EXPECT_EQ(bucket->quota_usage->num_requests_denied.load(std::memory_order_relaxed), 6);
+  EXPECT_EQ(bucket->percentage_quota_state->num_requests_seen.load(std::memory_order_relaxed), 8);
+  EXPECT_EQ(bucket->percentage_quota_state->num_requests_allowed.load(std::memory_order_relaxed),
+            2);
+}
+
+TEST_F(FilterTest, DecodeHeadersWithPercentageHundredAllowsAllRequests) {
+  addMatcherConfig(MatcherConfigType::Valid);
+  createFilter();
+  absl::flat_hash_map<std::string, std::string> custom_value_pairs = {{"environment", "staging"},
+                                                                      {"group", "envoy"}};
+  buildCustomHeader(custom_value_pairs);
+
+  absl::flat_hash_map<std::string, std::string> expected_bucket_ids = custom_value_pairs;
+  expected_bucket_ids.insert({"name", "prod"});
+  BucketId bucket_id = bucketIdFromMap(expected_bucket_ids);
+  const size_t bucket_id_hash = MessageUtil::hash(bucket_id);
+  std::shared_ptr<CachedBucket> bucket =
+      cachedPercentageBucket(bucket_id, 100, FractionalPercent::HUNDRED);
+
+  EXPECT_CALL(*mock_local_client_, getBucket(bucket_id_hash)).Times(4).WillRepeatedly(Return(bucket));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+
+  for (int i = 0; i < 4; ++i) {
+    Http::FilterHeadersStatus status = filter_->decodeHeaders(default_headers_, false);
+    EXPECT_EQ(status, Envoy::Http::FilterHeadersStatus::Continue);
+  }
+  EXPECT_EQ(bucket->quota_usage->num_requests_allowed.load(std::memory_order_relaxed), 4);
+  EXPECT_EQ(bucket->quota_usage->num_requests_denied.load(std::memory_order_relaxed), 0);
+  EXPECT_EQ(bucket->percentage_quota_state->num_requests_seen.load(std::memory_order_relaxed), 0);
+  EXPECT_EQ(bucket->percentage_quota_state->num_requests_allowed.load(std::memory_order_relaxed),
+            0);
+}
+
+TEST_F(FilterTest, DecodeHeadersWithPercentageAboveHundredIsCappedAndAllowsAllRequests) {
+  addMatcherConfig(MatcherConfigType::Valid);
+  createFilter();
+  absl::flat_hash_map<std::string, std::string> custom_value_pairs = {{"environment", "staging"},
+                                                                      {"group", "envoy"}};
+  buildCustomHeader(custom_value_pairs);
+
+  absl::flat_hash_map<std::string, std::string> expected_bucket_ids = custom_value_pairs;
+  expected_bucket_ids.insert({"name", "prod"});
+  BucketId bucket_id = bucketIdFromMap(expected_bucket_ids);
+  const size_t bucket_id_hash = MessageUtil::hash(bucket_id);
+  std::shared_ptr<CachedBucket> bucket =
+      cachedPercentageBucket(bucket_id, 101, FractionalPercent::HUNDRED);
+
+  EXPECT_CALL(*mock_local_client_, getBucket(bucket_id_hash)).Times(4).WillRepeatedly(Return(bucket));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+
+  for (int i = 0; i < 4; ++i) {
+    Http::FilterHeadersStatus status = filter_->decodeHeaders(default_headers_, false);
+    EXPECT_EQ(status, Envoy::Http::FilterHeadersStatus::Continue);
+  }
+  EXPECT_EQ(bucket->quota_usage->num_requests_allowed.load(std::memory_order_relaxed), 4);
+  EXPECT_EQ(bucket->quota_usage->num_requests_denied.load(std::memory_order_relaxed), 0);
+}
+
+TEST_F(FilterTest, DecodeHeadersWithPercentageStateIsIsolatedPerBucket) {
+  addMatcherConfig(MatcherConfigType::Valid);
+  createFilter();
+  absl::flat_hash_map<std::string, std::string> staging_pairs = {{"environment", "staging"},
+                                                                 {"group", "envoy"}};
+  buildCustomHeader(staging_pairs);
+  Http::TestRequestHeaderMapImpl other_headers{{":method", "GET"},
+                                               {":path", "/"},
+                                               {":scheme", "http"},
+                                               {":authority", "host"},
+                                               {"environment", "staging"},
+                                               {"group", "envoy2"}};
+
+  absl::flat_hash_map<std::string, std::string> prod_ids = staging_pairs;
+  prod_ids.insert({"name", "prod"});
+  BucketId prod_bucket_id = bucketIdFromMap(prod_ids);
+  const size_t prod_bucket_id_hash = MessageUtil::hash(prod_bucket_id);
+  std::shared_ptr<CachedBucket> prod_bucket =
+      cachedPercentageBucket(prod_bucket_id, 50, FractionalPercent::HUNDRED);
+
+  absl::flat_hash_map<std::string, std::string> other_ids = {{"environment", "staging"},
+                                                             {"group", "envoy2"},
+                                                             {"name", "prod"}};
+  BucketId other_bucket_id = bucketIdFromMap(other_ids);
+  const size_t other_bucket_id_hash = MessageUtil::hash(other_bucket_id);
+  std::shared_ptr<CachedBucket> other_bucket =
+      cachedPercentageBucket(other_bucket_id, 50, FractionalPercent::HUNDRED);
+
+  EXPECT_CALL(*mock_local_client_, getBucket(prod_bucket_id_hash))
+      .Times(4)
+      .WillRepeatedly(Return(prod_bucket));
+  EXPECT_CALL(*mock_local_client_, getBucket(other_bucket_id_hash))
+      .Times(4)
+      .WillRepeatedly(Return(other_bucket));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::TooManyRequests, _, _, _, _))
+      .Times(4);
+
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(filter_->decodeHeaders(default_headers_, false),
+              i % 2 == 0 ? Http::FilterHeadersStatus::StopIteration
+                         : Http::FilterHeadersStatus::Continue);
+    EXPECT_EQ(filter_->decodeHeaders(other_headers, false),
+              i % 2 == 0 ? Http::FilterHeadersStatus::StopIteration
+                         : Http::FilterHeadersStatus::Continue);
+  }
+
+  EXPECT_EQ(prod_bucket->quota_usage->num_requests_allowed.load(std::memory_order_relaxed), 2);
+  EXPECT_EQ(prod_bucket->quota_usage->num_requests_denied.load(std::memory_order_relaxed), 2);
+  EXPECT_EQ(prod_bucket->percentage_quota_state->num_requests_seen.load(std::memory_order_relaxed),
+            4);
+  EXPECT_EQ(other_bucket->quota_usage->num_requests_allowed.load(std::memory_order_relaxed), 2);
+  EXPECT_EQ(other_bucket->quota_usage->num_requests_denied.load(std::memory_order_relaxed), 2);
+  EXPECT_EQ(other_bucket->percentage_quota_state->num_requests_seen.load(std::memory_order_relaxed),
+            4);
 }
 
 TEST_F(FilterTest, DecodeHeaderWithPreviewBucket) {
