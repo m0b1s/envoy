@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package envoy.type.v3;
 
+import "envoy/type/v3/percent.proto";
 import "envoy/type/v3/ratelimit_unit.proto";
 import "envoy/type/v3/token_bucket.proto";
 
@@ -59,6 +60,22 @@ message RateLimitStrategy {
     RateLimitUnit time_unit = 2 [(validate.rules).enum = {defined_only: true}];
   }
 
+  // Best-effort limit of the percentage of requests to allow based on the observed request volume.
+  // For example, a value of 25% means approximately 25 out of every 100 requests should be allowed,
+  // and the remaining requests should be denied.
+  //
+  // A value of 0% is equivalent to ``BlanketRule.DENY_ALL``. Values at or above 100% are equivalent
+  // to ``BlanketRule.ALLOW_ALL`` and follow
+  // :ref:`FractionalPercent <envoy_v3_api_msg_type.v3.FractionalPercent>` cap-at-100% semantics.
+  //
+  // .. note::
+  //   Implementations should converge on the configured percentage over the observed request stream,
+  //   but the enforcement algorithm and behavior for individual requests are implementation-specific.
+  message PercentageBasedQuota {
+    // The percentage of observed requests to allow.
+    FractionalPercent percentage = 1 [(validate.rules).message = {required: true}];
+  }
+
   oneof strategy {
     option (validate.required) = true;
 
@@ -75,5 +92,10 @@ message RateLimitStrategy {
     // Allow the same number of requests as the number of tokens available in
     // the token bucket.
     TokenBucket token_bucket = 3;
+
+    // Best-effort limit of the percentage of observed requests to allow, see
+    // :ref:`PercentageBasedQuota
+    // <envoy_v3_api_msg_type.v3.RateLimitStrategy.PercentageBasedQuota>` for details.
+    PercentageBasedQuota percentage_based_quota = 4;
   }
 }

@@ -1,6 +1,6 @@
 # RLQS Percentage-Based Quota Strategies Tasks
 
-- [ ] Task-001: Add percentage quota strategy API
+- [x] Task-001: Add percentage quota strategy API
 - [ ] Task-002: Add percentage quota runtime state
 - [ ] Task-003: Enforce percentage quota strategy in the HTTP filter
 - [ ] Task-004: Accept percentage assignments in the RLQS client
