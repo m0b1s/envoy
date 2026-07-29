@@ -1286,6 +1286,86 @@ TEST_P(RateLimitQuotaIntegrationTest, MultiRequestWithTokenBucketThrottling) {
   }
 }
 
+TEST_P(RateLimitQuotaIntegrationTest, MultiRequestWithRequestsPercentageAssignment) {
+  DenyResponseSettings deny_response_settings;
+  deny_response_settings.mutable_http_status()->set_code(envoy::type::v3::StatusCode::Forbidden);
+  *deny_response_settings.mutable_http_body()->mutable_value() =
+      "Denied by requests_percentage assignment.";
+  envoy::config::core::v3::HeaderValueOption* new_header =
+      deny_response_settings.mutable_response_headers_to_add()->Add();
+  new_header->mutable_header()->set_key("custom-denial-header-key");
+  new_header->mutable_header()->set_value("custom-denial-header-value");
+
+  Matcher matcher = default_matcher_;
+  manipulateOnMatch(
+      {
+          .no_assignment_blanket_rule = RateLimitStrategy::ALLOW_ALL,
+          .deny_response_settings = deny_response_settings,
+      },
+      matcher.mutable_matcher_list()->mutable_matchers(0)->mutable_on_match());
+
+  initializeConfig(matcher);
+  HttpIntegrationTest::initialize();
+  absl::flat_hash_map<std::string, std::string> custom_headers = {{"environment", "staging"},
+                                                                  {"group", "envoy"}};
+
+  // The first request is allowed by the no-assignment behavior and creates the bucket.
+  sendClientRequest(&custom_headers);
+  ASSERT_TRUE(rlqs_upstream_->waitForHttpConnection(*dispatcher_, rlqs_connection_));
+  ASSERT_TRUE(rlqs_connection_->waitForNewStream(*dispatcher_, rlqs_stream_));
+
+  RateLimitQuotaUsageReports reports;
+  ASSERT_TRUE(rlqs_stream_->waitForGrpcMessage(*dispatcher_, reports));
+  ASSERT_THAT(reports.bucket_quota_usages_size(), 1);
+  EXPECT_EQ(reports.bucket_quota_usages(0).num_requests_allowed(), 1);
+  EXPECT_EQ(reports.bucket_quota_usages(0).num_requests_denied(), 0);
+  rlqs_stream_->startGrpcStream();
+  ASSERT_TRUE(expectAllowedRequest());
+
+  RateLimitQuotaResponse rlqs_response;
+  auto* bucket_action = rlqs_response.add_bucket_action();
+  bucket_action->mutable_bucket_id()->mutable_bucket()->insert(
+      {{"name", "prod"}, {"environment", "staging"}, {"group", "envoy"}});
+  auto* quota_assignment = bucket_action->mutable_quota_assignment_action();
+  quota_assignment->mutable_assignment_time_to_live()->set_seconds(120);
+  auto* allowed_percentage = quota_assignment->mutable_rate_limit_strategy()
+                                 ->mutable_requests_percentage()
+                                 ->mutable_allowed_request_percentage();
+  allowed_percentage->set_numerator(100);
+
+  WAIT_FOR_LOG_CONTAINS("debug", "RLQS buckets cache written to TLS.",
+                        { rlqs_stream_->sendGrpcMessage(rlqs_response); });
+
+  // A deterministic 100% requests_percentage assignment allows traffic upstream.
+  sendClientRequest(&custom_headers);
+  ASSERT_TRUE(expectAllowedRequest());
+
+  // Replace the assignment with deterministic 0% requests_percentage. Requests over quota should
+  // receive the configured denial response.
+  rlqs_response.mutable_bucket_action(0)
+      ->mutable_quota_assignment_action()
+      ->mutable_rate_limit_strategy()
+      ->mutable_requests_percentage()
+      ->mutable_allowed_request_percentage()
+      ->set_numerator(0);
+  WAIT_FOR_LOG_CONTAINS("debug", "RLQS buckets cache written to TLS.",
+                        { rlqs_stream_->sendGrpcMessage(rlqs_response); });
+
+  sendClientRequest(&custom_headers);
+  ASSERT_TRUE(expectDeniedRequest(403, {{"custom-denial-header-key", "custom-denial-header-value"}},
+                                  "Denied by requests_percentage assignment."));
+  sendClientRequest(&custom_headers);
+  ASSERT_TRUE(expectDeniedRequest(403, {{"custom-denial-header-key", "custom-denial-header-value"}},
+                                  "Denied by requests_percentage assignment."));
+
+  simTime().advanceTimeWait(std::chrono::seconds(report_interval_sec_));
+  ASSERT_TRUE(rlqs_stream_->waitForGrpcMessage(*dispatcher_, reports));
+  ASSERT_THAT(reports.bucket_quota_usages_size(), 1);
+  const auto& usage = reports.bucket_quota_usages(0);
+  EXPECT_EQ(usage.num_requests_allowed(), 1);
+  EXPECT_EQ(usage.num_requests_denied(), 2);
+}
+
 TEST_P(RateLimitQuotaIntegrationTest, MultiRequestWithTokenBucketExpiration) {
   int max_token = 3;
   int tokens_per_fill = 1;
