@@ -17,6 +17,7 @@ envoy_cc_library(
         ":client_lib",
         ":matcher_lib",
         ":quota_bucket_cache",
+        "//envoy/common:random_generator_interface",
         "//envoy/grpc:async_client_manager_interface",
         "//envoy/registry",
         "//source/common/http:headers_lib",

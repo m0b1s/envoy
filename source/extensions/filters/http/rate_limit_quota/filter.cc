@@ -42,13 +42,29 @@ using DenyResponseSettings = RateLimitQuotaBucketSettings::DenyResponseSettings;
 
 namespace {
 
-// Returns whether or not to allow a request based on the no-assignment-behavior
-// & populates an action.
-bool noAssignmentBehaviorShouldAllow(const NoAssignmentBehavior& no_assignment_behavior) {
-  // Only a blanket DENY_ALL fall-back should block the very first request.
-  return !(no_assignment_behavior.fallback_rate_limit().has_blanket_rule() &&
-           no_assignment_behavior.fallback_rate_limit().blanket_rule() ==
-               RateLimitStrategy::DENY_ALL);
+bool shouldAllowRequestsPercentage(
+    const RateLimitStrategy::RequestsPercentage& requests_percentage,
+    Random::RandomGenerator& random_generator) {
+  return ProtobufPercentHelper::evaluateFractionalPercent(
+      requests_percentage.allowed_request_percentage(), random_generator.random());
+}
+
+// Returns whether or not to allow a request based on the no-assignment-behavior.
+bool noAssignmentBehaviorShouldAllow(const NoAssignmentBehavior& no_assignment_behavior,
+                                     Random::RandomGenerator& random_generator) {
+  const RateLimitStrategy& fallback_rate_limit = no_assignment_behavior.fallback_rate_limit();
+  switch (fallback_rate_limit.strategy_case()) {
+  case RateLimitStrategy::kBlanketRule:
+    return fallback_rate_limit.blanket_rule() == RateLimitStrategy::ALLOW_ALL;
+  case RateLimitStrategy::kRequestsPercentage:
+    return shouldAllowRequestsPercentage(fallback_rate_limit.requests_percentage(),
+                                         random_generator);
+  case RateLimitStrategy::kTokenBucket:
+  case RateLimitStrategy::kRequestsPerTimeUnit:
+  case RateLimitStrategy::STRATEGY_NOT_SET:
+    return true;
+  }
+  return true; // Unreachable.
 }
 
 // Translate from the HttpStatus Code enum to the Envoy::Http::Code enum.
@@ -155,7 +171,8 @@ RateLimitQuotaFilter::recordBucketUsage(const Matcher::ActionConstSharedPtr& mat
     *default_bucket_action.mutable_quota_assignment_action()->mutable_rate_limit_strategy() =
         match_action.bucketSettings().no_assignment_behavior().fallback_rate_limit();
     shouldAllowInitialRequest =
-        noAssignmentBehaviorShouldAllow(match_action.bucketSettings().no_assignment_behavior());
+        noAssignmentBehaviorShouldAllow(match_action.bucketSettings().no_assignment_behavior(),
+                                        random_generator_);
   } else {
     default_bucket_action.mutable_quota_assignment_action()
         ->mutable_rate_limit_strategy()
@@ -310,6 +327,9 @@ bool RateLimitQuotaFilter::shouldAllowRequest(const CachedBucket& cached_bucket)
     // TokenBucket implementation in the cache. If it's null instead, then
     // it's due to a bug, and this will crash.
     return cached_bucket.token_bucket_limiter->consume(1, false);
+  case RateLimitStrategy::kRequestsPercentage:
+    return shouldAllowRequestsPercentage(rate_limit_strategy.requests_percentage(),
+                                         random_generator_);
   case RateLimitStrategy::kRequestsPerTimeUnit:
     // TODO(tyxia) Implement RequestsPerTimeUnit.
     ENVOY_LOG(warn, "RequestsPerTimeUnit is not yet supported by RLQS.");

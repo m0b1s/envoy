@@ -331,6 +331,7 @@ void GlobalRateLimitClientImpl::onQuotaResponseImpl(const RateLimitQuotaResponse
       const auto& rate_limit_strategy = action.quota_assignment_action().rate_limit_strategy();
       switch (rate_limit_strategy.strategy_case()) {
       case RateLimitStrategy::kBlanketRule:
+      case RateLimitStrategy::kRequestsPercentage:
         // No additional processing needed.
         break;
       case RateLimitStrategy::kTokenBucket:
