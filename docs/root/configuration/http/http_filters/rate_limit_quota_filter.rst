@@ -40,6 +40,29 @@ has expired, the filter can be configured to continue using the last quota assig
 The rate limit quota filter reports the request load for each bucket to the RLQS with the configured ``reporting_interval``. The RLQS may rebalance quota assignments based on the request
 load that each Envoy receives and push new quota assignments to Envoy instances.
 
+Quota strategies
+^^^^^^^^^^^^^^^^
+
+RLQS assignments and the configured fallback behaviors use
+:ref:`RateLimitStrategy <envoy_v3_api_msg_type.v3.RateLimitStrategy>` to describe how requests in a
+bucket are limited. In addition to blanket allow/deny and absolute-count strategies, a quota can be
+expressed as a percentage of bucket requests to allow by using ``requests_percentage``. Requests not
+selected by ``allowed_request_percentage`` are treated as over quota and use the configured deny
+response behavior.
+
+The percentage uses :ref:`FractionalPercent <envoy_v3_api_msg_type.v3.FractionalPercent>`. For
+example, the following fallback strategy allows approximately 25% of requests in the bucket and
+denies the rest until RLQS supplies an assignment:
+
+.. code-block:: yaml
+
+  no_assignment_behavior:
+    fallback_rate_limit:
+      requests_percentage:
+        allowed_request_percentage:
+          numerator: 25
+          denominator: HUNDRED
+
 Failure modes
 ^^^^^^^^^^^^^
 

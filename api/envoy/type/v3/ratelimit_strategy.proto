@@ -60,11 +60,11 @@ message RateLimitStrategy {
     RateLimitUnit time_unit = 2 [(validate.rules).enum = {defined_only: true}];
   }
 
-  // Best-effort limit expressed as the percentage of requests that should be allowed.
-  // Requests selected outside the configured percentage are denied.
+  // Best-effort limit expressed as the percentage of requests that should be allowed for a rate
+  // limit subject. Requests selected outside the configured percentage are over limit.
   message RequestsPercentage {
-    // The percentage of requests to allow for the rate limit subject. Denied requests are counted
-    // as over limit. If set to ``0%``, deny all requests (equivalent to
+    // The percentage of requests to allow for the rate limit subject. Requests not selected by the
+    // percentage are over limit. If set to ``0%``, deny all requests (equivalent to
     // ``BlanketRule.DENY_ALL``). If set to ``100%``, allow all requests (equivalent to
     // ``BlanketRule.ALLOW_ALL``). If the numerator is greater than the selected denominator, the
     // percentage is capped at ``100%`` as defined by
@@ -93,7 +93,8 @@ message RateLimitStrategy {
     // the token bucket.
     TokenBucket token_bucket = 3;
 
-    // Best-effort limit expressed as a percentage of requests to allow.
+    // Best-effort limit expressed as a percentage of requests to allow. Requests not selected by the
+    // percentage are over limit.
     RequestsPercentage requests_percentage = 4;
   }
 }
