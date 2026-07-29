@@ -51,9 +51,11 @@ struct CachedBucket {
                std::unique_ptr<BucketAction> cached_action,
                std::shared_ptr<envoy::type::v3::RateLimitStrategy> fallback_action,
                std::chrono::milliseconds fallback_ttl, const BucketAction& default_action,
-               std::shared_ptr<AtomicTokenBucketImpl> token_bucket_limiter)
+               std::shared_ptr<AtomicTokenBucketImpl> token_bucket_limiter,
+               bool reuse_last_assignment = false)
       : bucket_id(bucket_id), quota_usage(quota_usage), cached_action(std::move(cached_action)),
         fallback_action(fallback_action), fallback_ttl(fallback_ttl),
+        reuse_last_assignment(reuse_last_assignment),
         default_action(default_action), token_bucket_limiter(token_bucket_limiter) {}
 
   // BucketId object that is associated with this bucket. It is part of the
@@ -74,6 +76,9 @@ struct CachedBucket {
   // default_action.
   std::shared_ptr<envoy::type::v3::RateLimitStrategy> fallback_action;
   std::chrono::milliseconds fallback_ttl;
+  // True when expired_assignment_behavior is configured to reuse the last
+  // active assignment for fallback_ttl after the assignment expires.
+  bool reuse_last_assignment;
   // Default action defined by the bucket's no_assignment_behavior setting. Used
   // when the bucket is waiting for an assigned action from the RLQS server
   // (e.g. during initial bucket hits & after stale assignments expire).
@@ -103,10 +108,11 @@ public:
 
   // Safe creation & getting of global buckets.
   virtual void createBucket(const BucketId& bucket_id, size_t id,
-                            const BucketAction& default_bucket_action,
-                            std::unique_ptr<envoy::type::v3::RateLimitStrategy> fallback_action,
-                            std::chrono::milliseconds fallback_ttl,
-                            bool initial_request_allowed) PURE;
+                             const BucketAction& default_bucket_action,
+                             std::unique_ptr<envoy::type::v3::RateLimitStrategy> fallback_action,
+                             std::chrono::milliseconds fallback_ttl,
+                             bool initial_request_allowed,
+                             bool reuse_last_assignment = false) PURE;
   virtual std::shared_ptr<CachedBucket> getBucket(size_t id) PURE;
 };
 

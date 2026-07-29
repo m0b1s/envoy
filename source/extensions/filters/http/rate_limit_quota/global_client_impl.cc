@@ -147,25 +147,27 @@ RateLimitQuotaUsageReports GlobalRateLimitClientImpl::buildReports() {
 }
 
 void GlobalRateLimitClientImpl::createBucket(const BucketId& bucket_id, size_t id,
-                                             const BucketAction& default_bucket_action,
-                                             std::unique_ptr<RateLimitStrategy> fallback_action,
-                                             std::chrono::milliseconds fallback_ttl,
-                                             bool initial_request_allowed) {
+                                              const BucketAction& default_bucket_action,
+                                              std::unique_ptr<RateLimitStrategy> fallback_action,
+                                              std::chrono::milliseconds fallback_ttl,
+                                              bool initial_request_allowed,
+                                              bool reuse_last_assignment) {
   // Mutable to move fallback_action ownership into the main thread then into
   // the created bucket.
   main_dispatcher_.post([&, bucket_id, id, default_bucket_action,
-                         fallback_action_ptr = std::move(fallback_action), fallback_ttl,
-                         initial_request_allowed]() mutable {
+                          fallback_action_ptr = std::move(fallback_action), fallback_ttl,
+                          initial_request_allowed, reuse_last_assignment]() mutable {
     createBucketImpl(bucket_id, id, default_bucket_action, std::move(fallback_action_ptr),
-                     fallback_ttl, initial_request_allowed);
+                     fallback_ttl, initial_request_allowed, reuse_last_assignment);
   });
 }
 
 void GlobalRateLimitClientImpl::createBucketImpl(const BucketId& bucket_id, size_t id,
-                                                 const BucketAction& default_bucket_action,
-                                                 std::unique_ptr<RateLimitStrategy> fallback_action,
-                                                 std::chrono::milliseconds fallback_ttl,
-                                                 bool initial_request_allowed) {
+                                                  const BucketAction& default_bucket_action,
+                                                  std::unique_ptr<RateLimitStrategy> fallback_action,
+                                                  std::chrono::milliseconds fallback_ttl,
+                                                  bool initial_request_allowed,
+                                                  bool reuse_last_assignment) {
   // On the first createBucket call (so the first time a bucket is hit in the
   // RLQS filter), start the stream & reporting timer.
   if (!stream_tried_by_bucket_creation_) {
@@ -210,7 +212,8 @@ void GlobalRateLimitClientImpl::createBucketImpl(const BucketId& bucket_id, size
   buckets_cache_[id] = std::make_shared<CachedBucket>(
       bucket_id,
       std::make_shared<QuotaUsage>(initial_request_allowed, !initial_request_allowed, now), nullptr,
-      std::move(fallback_action), fallback_ttl, default_bucket_action, nullptr);
+      std::move(fallback_action), fallback_ttl, default_bucket_action, nullptr,
+      reuse_last_assignment);
 
   // Send initial usage report for this new bucket to notify the RLQS server of
   // the new bucket's activation.
@@ -323,7 +326,8 @@ void GlobalRateLimitClientImpl::onQuotaResponseImpl(const RateLimitQuotaResponse
         /*fallback_action=*/cached_bucket->fallback_action,
         /*fallback_ttl=*/cached_bucket->fallback_ttl,
         /*default_action=*/cached_bucket->default_action,
-        /*token_bucket_limiter=*/nullptr);
+        /*token_bucket_limiter=*/nullptr,
+        /*reuse_last_assignment=*/cached_bucket->reuse_last_assignment);
 
     // Translate `quota_assignment_action` to a TokenBucket or a blanket
     // assignment as appropriate.
@@ -455,9 +459,9 @@ void GlobalRateLimitClientImpl::onActionExpirationTimer(CachedBucket* bucket, si
   }
   std::shared_ptr<CachedBucket> cached_bucket = bucket_it->second;
 
-  // Without a fallback action, the cached action will be deleted and the bucket
-  // will revert to its default action.
-  if (cached_bucket->fallback_action == nullptr) {
+  // Without a fallback action or reuse-last-assignment behavior, the cached
+  // action will be deleted and the bucket will revert to its default action.
+  if (cached_bucket->fallback_action == nullptr && !cached_bucket->reuse_last_assignment) {
     ENVOY_LOG(debug,
               "No fallback action is configured for bucket id {}, reverting to "
               "its default action.",
@@ -469,8 +473,27 @@ void GlobalRateLimitClientImpl::onActionExpirationTimer(CachedBucket* bucket, si
         /*fallback_action=*/cached_bucket->fallback_action,
         /*fallback_ttl=*/cached_bucket->fallback_ttl,
         /*default_action=*/cached_bucket->default_action,
-        /*token_bucket_limiter=*/nullptr);
+        /*token_bucket_limiter=*/nullptr,
+        /*reuse_last_assignment=*/cached_bucket->reuse_last_assignment);
     // Write new bucket to TLS.
+    writeBucketsToTLS();
+    return;
+  }
+
+  if (cached_bucket->reuse_last_assignment) {
+    ENVOY_LOG(debug, "The cached action for a bucket has expired, reusing the "
+                     "last assignment for the configured fallback TTL.");
+    std::shared_ptr<CachedBucket> new_bucket = std::make_shared<CachedBucket>(
+        /*bucket_id=*/cached_bucket->bucket_id,
+        /*quota_usage=*/cached_bucket->quota_usage,
+        /*cached_action=*/std::make_unique<BucketAction>(*cached_bucket->cached_action),
+        /*fallback_action=*/cached_bucket->fallback_action,
+        /*fallback_ttl=*/cached_bucket->fallback_ttl,
+        /*default_action=*/cached_bucket->default_action,
+        /*token_bucket_limiter=*/cached_bucket->token_bucket_limiter,
+        /*reuse_last_assignment=*/cached_bucket->reuse_last_assignment);
+    buckets_cache_[id] = new_bucket;
+    startFallbackExpirationTimer(new_bucket.get(), id);
     writeBucketsToTLS();
     return;
   }
@@ -510,7 +533,8 @@ void GlobalRateLimitClientImpl::onActionExpirationTimer(CachedBucket* bucket, si
       /*fallback_action=*/cached_bucket->fallback_action,
       /*fallback_ttl=*/cached_bucket->fallback_ttl,
       /*default_action=*/cached_bucket->default_action,
-      /*token_bucket_limiter=*/new_token_bucket);
+      /*token_bucket_limiter=*/new_token_bucket,
+      /*reuse_last_assignment=*/cached_bucket->reuse_last_assignment);
   buckets_cache_[id] = new_bucket;
   // Start the fallback ttl timer for the new bucket.
   startFallbackExpirationTimer(new_bucket.get(), id);
@@ -551,7 +575,8 @@ void GlobalRateLimitClientImpl::onFallbackExpirationTimer(CachedBucket* bucket, 
       /*fallback_action=*/cached_bucket->fallback_action,
       /*fallback_ttl=*/cached_bucket->fallback_ttl,
       /*default_action=*/cached_bucket->default_action,
-      /*token_bucket_limiter=*/nullptr);
+      /*token_bucket_limiter=*/nullptr,
+      /*reuse_last_assignment=*/cached_bucket->reuse_last_assignment);
   // Write new bucket to TLS.
   writeBucketsToTLS();
 }

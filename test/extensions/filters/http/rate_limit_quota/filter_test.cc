@@ -457,8 +457,8 @@ TEST_F(FilterTest, DecodeHeaderWithValidOnNoMatchDenyWithSettings) {
   // matcher's `no_assignment_behavior` & `deny_response_settings`.
   EXPECT_CALL(*mock_local_client_, getBucket(bucket_id_hash)).WillOnce(Return(nullptr));
   EXPECT_CALL(*mock_local_client_, createBucket(ProtoEqIgnoreRepeatedFieldOrdering(bucket_id),
-                                                bucket_id_hash, ProtoEq(no_assignment_action), _,
-                                                std::chrono::milliseconds::zero(), false))
+                                                 bucket_id_hash, ProtoEq(no_assignment_action), _,
+                                                 std::chrono::milliseconds::zero(), false, false))
       .WillOnce(Return());
 
   Http::FilterHeadersStatus status = filter_->decodeHeaders(default_headers_, false);
@@ -496,8 +496,8 @@ TEST_F(FilterTest, DecodeHeadersWithoutCachedAssignment) {
   EXPECT_CALL(*mock_local_client_, getBucket(bucket_id_hash)).WillOnce(Return(nullptr));
   EXPECT_CALL(*mock_local_client_,
               createBucket(ProtoEqIgnoreRepeatedFieldOrdering(bucket_id), bucket_id_hash,
-                           ProtoEq(expected_action), testing::IsNull(),
-                           std::chrono::milliseconds::zero(), true))
+                            ProtoEq(expected_action), testing::IsNull(),
+                            std::chrono::milliseconds::zero(), true, false))
       .WillOnce(Return());
 
   Http::FilterHeadersStatus status = filter_->decodeHeaders(default_headers_, false);
@@ -715,13 +715,13 @@ TEST_F(FilterTest, DecodeHeaderWithPreviewBucket) {
   EXPECT_CALL(*mock_local_client_, getBucket(bucket_id_hash)).WillOnce(Return(nullptr));
   EXPECT_CALL(*mock_local_client_,
               createBucket(ProtoEqIgnoreRepeatedFieldOrdering(preview_bucket_id),
-                           preview_bucket_id_hash, ProtoEq(preview_expected_action),
-                           testing::IsNull(), std::chrono::milliseconds::zero(), true))
+                            preview_bucket_id_hash, ProtoEq(preview_expected_action),
+                            testing::IsNull(), std::chrono::milliseconds::zero(), true, false))
       .WillOnce(Return());
   EXPECT_CALL(*mock_local_client_,
               createBucket(ProtoEqIgnoreRepeatedFieldOrdering(bucket_id), bucket_id_hash,
-                           ProtoEq(expected_action), testing::IsNull(),
-                           std::chrono::milliseconds::zero(), false))
+                            ProtoEq(expected_action), testing::IsNull(),
+                            std::chrono::milliseconds::zero(), false, false))
       .WillOnce(Return());
 
   Http::FilterHeadersStatus status = filter_->decodeHeaders(default_headers_, false);

@@ -38,6 +38,7 @@ const char kPreviewBucketMetadataNamespace[] =
 using envoy::extensions::filters::http::rate_limit_quota::v3::RateLimitQuotaBucketSettings;
 using envoy::type::v3::RateLimitStrategy;
 using NoAssignmentBehavior = RateLimitQuotaBucketSettings::NoAssignmentBehavior;
+using ExpiredAssignmentBehavior = RateLimitQuotaBucketSettings::ExpiredAssignmentBehavior;
 using DenyResponseSettings = RateLimitQuotaBucketSettings::DenyResponseSettings;
 
 namespace {
@@ -182,12 +183,23 @@ RateLimitQuotaFilter::recordBucketUsage(const Matcher::ActionConstSharedPtr& mat
   // Determine expiration fallback behavior & TTL from
   // expired_assignment_behavior before resorting back to
   // no_assignment_behavior for stale buckets.
-  std::unique_ptr<RateLimitStrategy> expiration_fallback_action =
-      (match_action.bucketSettings().has_expired_assignment_behavior() &&
-       match_action.bucketSettings().expired_assignment_behavior().has_fallback_rate_limit())
-          ? std::make_unique<RateLimitStrategy>(
-                match_action.bucketSettings().expired_assignment_behavior().fallback_rate_limit())
-          : nullptr;
+  std::unique_ptr<RateLimitStrategy> expiration_fallback_action = nullptr;
+  bool reuse_last_assignment = false;
+  if (match_action.bucketSettings().has_expired_assignment_behavior()) {
+    const auto& expired_assignment_behavior =
+        match_action.bucketSettings().expired_assignment_behavior();
+    switch (expired_assignment_behavior.expired_assignment_behavior_case()) {
+    case ExpiredAssignmentBehavior::kFallbackRateLimit:
+      expiration_fallback_action =
+          std::make_unique<RateLimitStrategy>(expired_assignment_behavior.fallback_rate_limit());
+      break;
+    case ExpiredAssignmentBehavior::kReuseLastAssignment:
+      reuse_last_assignment = true;
+      break;
+    case ExpiredAssignmentBehavior::EXPIRED_ASSIGNMENT_BEHAVIOR_NOT_SET:
+      break;
+    }
+  }
   uint64_t expiration_fallback_ttl_secs =
       (match_action.bucketSettings().has_expired_assignment_behavior() &&
        match_action.bucketSettings()
@@ -206,7 +218,7 @@ RateLimitQuotaFilter::recordBucketUsage(const Matcher::ActionConstSharedPtr& mat
   // the global cache. This will be done by the main thread.
   client_->createBucket(bucket_id_proto, bucket_id, default_bucket_action,
                         std::move(expiration_fallback_action), expiration_fallback_ttl,
-                        shouldAllowInitialRequest);
+                        shouldAllowInitialRequest, reuse_last_assignment);
   ENVOY_LOG(debug, "Requesting addition to the global RLQS bucket cache: ",
             bucket_id_proto.ShortDebugString());
 

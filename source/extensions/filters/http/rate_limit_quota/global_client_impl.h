@@ -89,8 +89,9 @@ public:
   // by the main thread. Pointer swaps to TLS make the resources readable to
   // worker threads' LocalRateLimitClientImpl instances.
   void createBucket(const BucketId& bucket_id, size_t id, const BucketAction& default_bucket_action,
-                    std::unique_ptr<envoy::type::v3::RateLimitStrategy> fallback_action,
-                    std::chrono::milliseconds fallback_ttl, bool initial_request_allowed);
+                     std::unique_ptr<envoy::type::v3::RateLimitStrategy> fallback_action,
+                     std::chrono::milliseconds fallback_ttl, bool initial_request_allowed,
+                     bool reuse_last_assignment = false);
 
   // Set optional callbacks. Primarily used for testing asynchronous operations.
   // Not thread-safe to call when the client is in-use.
@@ -119,9 +120,10 @@ private:
   // Helpers to execute in the main thread, triggered by public interfaces or by
   // internal flows.
   void createBucketImpl(const BucketId& bucket_id, size_t id,
-                        const BucketAction& default_bucket_action,
-                        std::unique_ptr<envoy::type::v3::RateLimitStrategy> fallback_action,
-                        std::chrono::milliseconds fallback_ttl, bool initial_request_allowed);
+                         const BucketAction& default_bucket_action,
+                         std::unique_ptr<envoy::type::v3::RateLimitStrategy> fallback_action,
+                         std::chrono::milliseconds fallback_ttl, bool initial_request_allowed,
+                         bool reuse_last_assignment);
   void sendUsageReportImpl(const RateLimitQuotaUsageReports& reports);
   void onQuotaResponseImpl(const RateLimitQuotaResponse* response);
   bool startStreamImpl();

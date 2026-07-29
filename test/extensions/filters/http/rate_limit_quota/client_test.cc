@@ -11,6 +11,7 @@
 #include "envoy/grpc/status.h"
 #include "envoy/service/rate_limit_quota/v3/rlqs.pb.h"
 #include "envoy/thread_local/thread_local.h"
+#include "envoy/type/v3/percent.pb.h"
 #include "envoy/type/v3/ratelimit_strategy.pb.h"
 #include "envoy/type/v3/token_bucket.pb.h"
 
@@ -220,12 +221,25 @@ protected:
   }
 
   BucketAction buildRequestsPerTimeUnitAction(const BucketId& bucket_id,
-                                              uint64_t requests_per_time_unit,
-                                              RateLimitUnit time_unit) {
+                                               uint64_t requests_per_time_unit,
+                                               RateLimitUnit time_unit) {
     BucketAction action = buildRequestsPerTimeUnitAction(requests_per_time_unit, time_unit);
     action.mutable_bucket_id()->CopyFrom(bucket_id);
     action.mutable_quota_assignment_action()->mutable_assignment_time_to_live()->set_seconds(
         action_ttl_secs);
+    return action;
+  }
+
+  BucketAction buildRequestsPercentageAction(const BucketId& bucket_id, uint32_t numerator) {
+    BucketAction action;
+    auto* quota = action.mutable_quota_assignment_action();
+    auto* percentage = quota->mutable_rate_limit_strategy()
+                           ->mutable_requests_percentage()
+                           ->mutable_allowed_request_percentage();
+    percentage->set_numerator(numerator);
+    percentage->set_denominator(envoy::type::v3::FractionalPercent::HUNDRED);
+    quota->mutable_assignment_time_to_live()->set_seconds(action_ttl_secs);
+    action.mutable_bucket_id()->CopyFrom(bucket_id);
     return action;
   }
 
@@ -1217,6 +1231,72 @@ TEST_F(GlobalClientTest, TestFallbackToDuplicateTokenBucket) {
   RateLimitTestClient::assertMockTimer(new_token_bucket->fallback_expiration_timer.get())
       ->invokeCallback();
   waitForNotification(cb_ptr_->fallback_expired);
+}
+
+TEST_F(GlobalClientTest, TestReuseLastAssignmentPreservesRequestsPercentage) {
+  mock_stream_client->expectStreamCreation(1);
+  mock_stream_client->expectTimerCreations(reporting_interval_, action_ttl, 1, fallback_ttl, 1);
+
+  RateLimitQuotaUsageReports expected_reports = buildReports(
+      std::vector<reportData>{{/*allowed=*/1, /*denied=*/0, /*bucket_id=*/sample_bucket_id_}});
+  EXPECT_CALL(
+      mock_stream_client->stream_,
+      sendMessageRaw_(Grpc::ProtoBufferEqIgnoreRepeatedFieldOrdering(expected_reports), false))
+      .Times(2);
+
+  cb_ptr_->expectBuckets({sample_id_hash_});
+  global_client_->createBucket(sample_bucket_id_, sample_id_hash_, default_allow_action, nullptr,
+                               fallback_ttl, true, true);
+  cb_ptr_->waitForExpectedBuckets();
+
+  setAtomic(1, getQuotaUsage(*buckets_tls_, sample_id_hash_)->num_requests_allowed);
+  mock_stream_client->timer_->invokeCallback();
+  waitForNotification(cb_ptr_->report_sent);
+
+  BucketAction requests_percentage_action = buildRequestsPercentageAction(sample_bucket_id_, 25);
+
+  std::unique_ptr<RateLimitQuotaResponse> response = std::make_unique<RateLimitQuotaResponse>();
+  response->add_bucket_action()->CopyFrom(requests_percentage_action);
+
+  global_client_->onReceiveMessage(std::move(response));
+  waitForNotification(cb_ptr_->response_processed);
+
+  std::shared_ptr<CachedBucket> requests_percentage_bucket =
+      getBucket(*buckets_tls_, sample_id_hash_);
+  ASSERT_TRUE(requests_percentage_bucket && requests_percentage_bucket->cached_action);
+  EXPECT_TRUE(unordered_differencer_.Equals(*requests_percentage_bucket->cached_action,
+                                            requests_percentage_action));
+  EXPECT_TRUE(requests_percentage_bucket->reuse_last_assignment);
+
+  ASSERT_EQ(mock_stream_client->expiration_timers_.size(), 1);
+  Event::MockTimer* requests_percentage_expiration_timer =
+      RateLimitTestClient::assertMockTimer(
+          requests_percentage_bucket->action_expiration_timer.get());
+  requests_percentage_expiration_timer->invokeCallback();
+  waitForNotification(cb_ptr_->action_expired);
+
+  std::shared_ptr<CachedBucket> reused_requests_percentage_bucket =
+      getBucket(*buckets_tls_, sample_id_hash_);
+  EXPECT_NE(requests_percentage_bucket.get(), reused_requests_percentage_bucket.get());
+  ASSERT_EQ(mock_stream_client->fallback_timers_.size(), 1);
+  ASSERT_TRUE(reused_requests_percentage_bucket->cached_action);
+  EXPECT_TRUE(unordered_differencer_.Equals(
+      *reused_requests_percentage_bucket->cached_action, requests_percentage_action));
+  EXPECT_TRUE(reused_requests_percentage_bucket->reuse_last_assignment);
+  ASSERT_TRUE(reused_requests_percentage_bucket->fallback_expiration_timer);
+  ASSERT_FALSE(reused_requests_percentage_bucket->action_expiration_timer);
+
+  RateLimitTestClient::assertMockTimer(
+      reused_requests_percentage_bucket->fallback_expiration_timer.get())
+      ->invokeCallback();
+  waitForNotification(cb_ptr_->fallback_expired);
+
+  std::shared_ptr<CachedBucket> default_bucket = getBucket(*buckets_tls_, sample_id_hash_);
+  EXPECT_NE(reused_requests_percentage_bucket.get(), default_bucket.get());
+  ASSERT_FALSE(default_bucket->cached_action);
+  ASSERT_FALSE(default_bucket->fallback_expiration_timer);
+  EXPECT_TRUE(default_bucket->reuse_last_assignment);
+  ASSERT_TRUE(default_bucket->default_action.has_quota_assignment_action());
 }
 
 TEST_F(GlobalClientTest, TestAbandonAction) {
