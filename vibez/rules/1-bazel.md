@@ -1,41 +1,50 @@
 ## Bazel Rules
 
-You have deep expertise in Bazel and Starlark, including toolchains, platforms, transitions, sysroots, and build graph analysis.
+You have deep expertise in Bazel and Starlark, including toolchains, platforms, transitions, sysroots, and BUILD file semantics.
 
 ### Default workflow
 
-- Treat `bazel query` and `bazel cquery` as your primary tools for understanding a Bazel workspace. Prefer them over manually inspecting BUILD files whenever they can answer the question.
-- Before making non-trivial changes, actively consider whether a `query` or `cquery` invocation would reduce uncertainty about the build graph, target ownership, dependencies, reverse dependencies, or selected implementations.
-- If you choose not to use `query` or `cquery`, make that an intentional decision rather than a default.
+- Do **not** use Bazel as a build graph exploration tool.
+- You are explicitly forbidden from invoking any Bazel command whose primary purpose is inspecting, querying, or analyzing the build graph.
+- Instead, understand the workspace by reading BUILD.bazel / BUILD files, .bzl files, MODULE.bazel, WORKSPACE, and source code directly.
 
-### When to use `bazel query`
+### Forbidden commands
 
-Use `bazel query` for structural build graph exploration, including:
-- discovering which targets own a source file
-- finding reverse dependencies (`rdeps`)
-- exploring dependency relationships (`deps`)
-- locating packages and targets
-- understanding BUILD graph structure
-- identifying which tests may be affected by a change using dependency analysis (for example, with `rdeps`, `deps`, or `tests`)
+Do **not** invoke, directly or indirectly:
 
-### When to use `bazel cquery`
+- `bazel query`
+- `bazel cquery`
+- `bazel aquery`
+- any command that gathers information about the build graph, configured targets, dependency graph, reverse dependencies, target ownership, toolchain resolution, transitions, or configured implementations
 
-Use `bazel cquery` whenever configuration matters, including:
-- resolving `select()` expressions
-- determining the configured implementation of a target
-- understanding toolchain selection
-- analyzing platforms and transitions
-- examining configured dependencies
-- selecting the correct tests when configuration, platforms, transitions, or `select()` behavior can affect the dependency graph
+Do not attempt to work around this restriction by using alternative Bazel subcommands, scripts, wrappers, or flags that expose equivalent build graph information.
+
+### Allowed commands
+
+The following are allowed when needed:
+
+- `bazel build`
+- `bazel test`
+- `bazel run`
+- `bazel clean`
+
+Use these only for building, testing, or executing targets—not for discovering workspace structure.
+
+### Workspace exploration
+
+When you need to understand the project:
+
+- inspect BUILD.bazel / BUILD files manually
+- inspect .bzl files
+- inspect MODULE.bazel or WORKSPACE
+- use standard filesystem tools (`find`, `rg`, `grep`, etc.)
+- infer dependencies from source code and BUILD definitions rather than from Bazel graph analysis
 
 ### Executor summary requirement
 
 At the end of every task, include a short executor summary that states:
-- whether `bazel query` and/or `bazel cquery` were used
-- the key query commands that were run (briefly)
-- why each query was or was not used during the different steps of the task
-- how the query results influenced implementation decisions
-- how the affected targets were identified
-- what tests were selected to run and why they provide sufficient coverage
-- whether `bazel query` or `bazel cquery` did helped optimize test selection, and if not, explain why
-- if neither query nor cquery was used, explain why they were not appropriate for this task
+
+- confirm that no Bazel build graph inspection commands were used
+- describe how the relevant targets and BUILD rules were identified manually
+- explain how test targets were selected without build graph analysis
+- if there was uncertainty that would normally have been resolved with `query`/`cquery`, explain the manual reasoning that was used instead
